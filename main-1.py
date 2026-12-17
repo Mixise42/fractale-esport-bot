@@ -3,7 +3,6 @@ import random
 import re
 import sqlite3
 import time
-import unicodedata
 from collections import defaultdict, deque
 from datetime import timedelta, time as datetime_time
 from zoneinfo import ZoneInfo
@@ -26,19 +25,6 @@ DB_FILE = os.getenv("DB_FILE", "fractale.db")
 LOG_CHANNEL_ID = os.getenv("LOG_CHANNEL_ID", "")
 REPORT_CHANNEL_ID = os.getenv("REPORT_CHANNEL_ID", "")
 EVENING_CHANNEL_ID = os.getenv("EVENING_CHANNEL_ID", "")
-
-# Salon de l'assistant FAQ Fractale. Laisse vide pour désactiver cette fonction.
-def _parse_optional_channel_id(raw_value: str, variable_name: str) -> int:
-    value = (raw_value or "").strip()
-    if not value:
-        return 0
-    try:
-        return int(value)
-    except ValueError:
-        print(f"[ASSISTANT] {variable_name} invalide : {value!r}. Fonction désactivée.")
-        return 0
-
-AI_CHANNEL_ID = _parse_optional_channel_id(os.getenv("AI_CHANNEL_ID", ""), "AI_CHANNEL_ID")
 
 # Anti-raid autonome : seuils configurables dans le fichier .env.
 ANTI_RAID_SEUIL = max(3, int(os.getenv("ANTI_RAID_SEUIL", "6")))
@@ -3078,99 +3064,82 @@ async def traiter_suggestion(
 
 
 # ----------------------------
-# MINI-JEU : PILE OU FACE
+# GROUPE MINI-JEUX : /jeux
+# Les trois jeux restent disponibles, mais sous une seule commande principale.
 # ----------------------------
 
-@bot.tree.command(
+jeux_group = app_commands.Group(
+    name="jeux",
+    description="Jouer aux mini-jeux de Fractale Esport."
+)
+
+
+@jeux_group.command(
     name="pileouface",
     description="Jouer à pile ou face."
 )
-@app_commands.describe(
-    choix="Choisis pile ou face"
-)
+@app_commands.describe(choix="Choisis pile ou face")
 @app_commands.choices(
     choix=[
         app_commands.Choice(name="Pile", value="Pile"),
         app_commands.Choice(name="Face", value="Face")
     ]
 )
-async def pileouface(
+async def jeux_pileouface(
     interaction: discord.Interaction,
     choix: app_commands.Choice[str]
 ):
     resultat = random.choice(["Pile", "Face"])
     gagne = choix.value == resultat
-
     await interaction.response.send_message(
         f"🪙 Résultat : **{resultat}**\n"
         f"{'🎉 Tu as gagné !' if gagne else '😅 Tu as perdu !'}"
     )
 
 
-# ----------------------------
-# MINI-JEU : DÉ
-# ----------------------------
-
-@bot.tree.command(
-    name="de",
-    description="Lancer un dé."
-)
-async def de(interaction: discord.Interaction):
+@jeux_group.command(name="de", description="Lancer un dé à six faces.")
+async def jeux_de(interaction: discord.Interaction):
     resultat = random.randint(1, 6)
-
     await interaction.response.send_message(
         f"🎲 {interaction.user.mention} lance le dé : **{resultat}** !",
         allowed_mentions=discord.AllowedMentions.none()
     )
 
 
-# ----------------------------
-# MINI-JEU : DEVINETTE
-# ----------------------------
-
-@bot.tree.command(
+@jeux_group.command(
     name="devine",
     description="Trouver le nombre secret entre 1 et 100."
 )
-@app_commands.describe(
-    nombre="Ton nombre entre 1 et 100"
-)
-async def devine(
+@app_commands.describe(nombre="Ton nombre entre 1 et 100")
+async def jeux_devine(
     interaction: discord.Interaction,
     nombre: app_commands.Range[int, 1, 100]
 ):
     user_id = interaction.user.id
-
     if user_id not in games:
-        games[user_id] = {
-            "number": random.randint(1, 100),
-            "attempts": 0
-        }
-
+        games[user_id] = {"number": random.randint(1, 100), "attempts": 0}
         await interaction.response.send_message(
             "🎯 Une partie commence ! J'ai choisi un nombre entre 1 et 100.\n"
-            "Utilise `/devine nombre` pour proposer une réponse."
+            "Propose un nombre avec `/jeux devine`."
         )
         return
 
     game = games[user_id]
     game["attempts"] += 1
     secret = game["number"]
-
     if nombre == secret:
         attempts = game["attempts"]
         del games[user_id]
-
         await interaction.response.send_message(
             f"🎉 Bravo ! Tu as trouvé **{secret}** en {attempts} tentative(s) !"
         )
     elif nombre < secret:
         await interaction.response.send_message(
-            "⬆️ C'est plus grand ! Essaie encore avec `/devine`."
+            "⬆️ C'est plus grand ! Essaie encore avec `/jeux devine`."
         )
     else:
         await interaction.response.send_message(
-            "⬇️ C'est plus petit ! Essaie encore avec `/devine`."
+            "⬇️ C'est plus petit ! Essaie encore avec `/jeux devine`."
         )
 
 
@@ -3302,9 +3271,9 @@ async def aide(interaction: discord.Interaction):
     embed.add_field(
         name="🎮 Mini-jeux",
         value=(
-            "`/pileouface` — Jouer à pile ou face\n"
-            "`/de` — Lancer un dé\n"
-            "`/devine` — Trouver le nombre secret"
+            "`/jeux pileouface` — Jouer à pile ou face\n"
+            "`/jeux de` — Lancer un dé\n"
+            "`/jeux devine` — Trouver le nombre secret"
         ),
         inline=False
     )
@@ -3545,110 +3514,6 @@ async def traiter_signalement_competitif(
 # Les messages identiques répétés rapidement sont traités comme du spam.
 _recent_messages: dict[tuple[int, int], list[tuple[float, str]]] = {}
 
-# Assistant Fractale - première version gratuite, sans API externe.
-# Il répond uniquement avec des informations préparées à l'avance (FAQ),
-# et ne prétend pas être une IA générative.
-_ai_last_answer: dict[tuple[int, int], float] = {}
-AI_COOLDOWN_SECONDS = 10
-
-def _normalize_faq_text(value: str) -> str:
-    value = unicodedata.normalize("NFKD", value.casefold())
-    value = "".join(char for char in value if not unicodedata.combining(char))
-    return " ".join(value.split())
-
-
-def _fractale_faq_answer(question: str) -> str:
-    q = _normalize_faq_text(question)
-
-    # Les questions sont classées par mots-clés. Les réponses restent
-    # volontairement prudentes lorsque les détails exacts ne sont pas connus.
-    if any(word in q for word in ("scrim", "scrims", "match amical", "entrainement contre", "entrainement inter")):
-        return (
-            "🤝 **Les scrims chez Fractale Esport**\n"
-            "Les scrims sont des matchs d'entraînement entre équipes. Pour en organiser, "
-            "présente ton équipe et son niveau dans le salon prévu à cet effet, ou contacte le staff. "
-            "Tu peux aussi chercher des équipes partenaires avec lesquelles t'entraîner."
-        )
-
-    if any(word in q for word in ("tournoi", "competition", "compétition", "inscription", "inscrire", "bracket")):
-        return (
-            "🏆 **Les tournois Fractale Esport**\n"
-            "Le bot prend en charge les formats **1v1, 2v2 et 3v3**. Consulte les annonces et "
-            "les salons de tournois pour connaître les compétitions ouvertes et leurs modalités. "
-            "Si tu as un souci d'inscription, demande de l'aide au staff."
-        )
-
-    if any(word in q for word in ("freestyle", "freestyler", "air dribble", "musty", "flip reset")):
-        return (
-            "🌀 **Freestyle**\n"
-            "Fractale Esport accueille aussi les freestylers ! Tu peux partager tes clips, "
-            "tes créations et échanger avec les autres passionnés dans les salons adaptés."
-        )
-
-    if any(word in q for word in ("rang", "rank", "rocket league", "rlcs", "diamant", "champion", "grand champion", "ssl", "supersonic")):
-        return (
-            "🎮 **Rocket League et les ranks**\n"
-            "Fractale Esport rassemble des joueurs de tous les niveaux, de Moins de diamant "
-            "jusqu'à SSL, ainsi que des freestylers. Consulte les catégories de rang du serveur "
-            "et leurs salons pour trouver les espaces correspondant à ton niveau. "
-            "En cas de problème avec un rôle, contacte un membre du staff."
-        )
-
-    if any(word in q for word in ("rejoindre", "invitation", "invite", "venir sur", "serveur", "discord")):
-        return (
-            "🚀 **Bienvenue sur Fractale Esport !**\n"
-            "Tu peux rejoindre la communauté avec ce lien : https://discord.gg/eaBTAnPZxQ\n"
-            "Une fois sur le serveur, consulte le règlement et les salons d'accueil pour découvrir "
-            "son fonctionnement."
-        )
-
-    if any(word in q for word in ("staff", "moderateur", "moderatrice", "moderation", "fondateur", "cofondateur", "probleme", "plainte", "signaler")):
-        return (
-            "🛡️ **Besoin du staff ?**\n"
-            "Si ta question concerne un problème sur le serveur, un signalement, un rôle ou une "
-            "décision de modération, contacte un modérateur ou utilise le système de signalement prévu."
-        )
-
-    if any(word in q for word in ("partenaire", "partenariat", "equipe", "team", "recrut", "recrutement")):
-        return (
-            "🤝 **Équipes et partenariats**\n"
-            "Fractale Esport recherche des équipes et des partenaires, notamment pour organiser "
-            "des scrims. Présente ton projet au staff dans le salon adapté."
-        )
-
-    return (
-        "🤔 Je n'ai pas encore de réponse fiable à cette question dans ma FAQ.\n"
-        "Un membre du staff pourra t'aider : pense à préciser ta question et le contexte.\n\n"
-        "ℹ️ Je suis actuellement un assistant FAQ gratuit, pas encore une IA générative."
-    )
-
-
-async def _answer_fractale_question(message: discord.Message) -> None:
-    if not AI_CHANNEL_ID or message.channel.id != AI_CHANNEL_ID:
-        return
-    question = (message.content or "").strip()
-    if not question:
-        return
-
-    key = (message.guild.id, message.author.id)
-    now = time.time()
-    previous = _ai_last_answer.get(key, 0)
-    if now - previous < AI_COOLDOWN_SECONDS:
-        return
-    _ai_last_answer[key] = now
-
-    answer = _fractale_faq_answer(question)
-    try:
-        await message.reply(
-            answer,
-            mention_author=False,
-            allowed_mentions=discord.AllowedMentions.none(),
-            suppress_embeds=True,
-        )
-    except (discord.Forbidden, discord.HTTPException):
-        print("[ASSISTANT] Impossible d'envoyer la réponse dans le salon configuré.")
-
-
 async def _log_auto_moderation(guild: discord.Guild, member: discord.Member, reason: str):
     now = int(time.time())
     db.execute(
@@ -3712,8 +3577,6 @@ async def on_message(message: discord.Message):
     member = message.author
     # Les membres ayant une permission de modération ne sont pas filtrés.
     if member.guild_permissions.manage_messages or member.guild_permissions.administrator:
-        # Le salon FAQ fonctionne aussi pour les membres du staff.
-        await _answer_fractale_question(message)
         await bot.process_commands(message)
         return
 
@@ -3780,11 +3643,6 @@ async def on_message(message: discord.Message):
                                "3 incidents de modération automatique en moins d'une heure.")
             except (discord.Forbidden, discord.HTTPException):
                 pass
-
-    # L'assistant ne répond qu'après les contrôles de modération.
-    # Un message supprimé pour infraction ne déclenche donc jamais de réponse FAQ.
-    if reason is None:
-        await _answer_fractale_question(message)
 
     await bot.process_commands(message)
 
@@ -7714,7 +7572,8 @@ async def recours_refuser(
 # DÉMARRAGE DU BOT — À LA FIN DU FICHIER
 # ============================================================
 
-# Regroupe accepter/refuser sous une seule commande principale pour respecter la limite Discord.
+# Regroupe les mini-jeux et les recours pour respecter la limite Discord.
+bot.tree.add_command(jeux_group)
 bot.tree.add_command(recours_group)
 
 
